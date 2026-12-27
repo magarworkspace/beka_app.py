@@ -7,7 +7,6 @@ from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 
 st.set_page_config(page_title="Surtido y Etiquetas Sears", page_icon="👓", layout="wide")
 
-# Catálogo base de nombres cortos conocidos para limpiar direcciones largas de Sears
 TIENDAS_CONOCIDAS = {
     "00051": "RIO",
     "00052": "DORIANS ENSENADA",
@@ -48,11 +47,10 @@ TIENDAS_CONOCIDAS = {
 }
 
 def limpiar_nombre_tienda(num_tienda, resto_linea):
-    num_pad = num_tienda.zfill(5)
+    num_pad = str(num_tienda).zfill(5)
     if num_pad in TIENDAS_CONOCIDAS:
         return TIENDAS_CONOCIDAS[num_pad]
     
-    # Si es una tienda nueva que no está en el diccionario, quitamos palabras comunes de calle
     texto = resto_linea.strip()
     corte = re.search(r"\b(AV|BLVD|BOULEVARD|CALZ|CALLE|CARR|CARRETERA|ANILLO|PERIFERICO|LOTE|MANZANA|NO\.|NUM|BORDO|CANAL)\b", texto)
     if corte:
@@ -68,28 +66,25 @@ def leer_oc_sears(archivo_pdf):
     registros = []
     tienda_num_actual = None
     tienda_nombre_actual = None
-    en_resumen = False
+    texto_debug = []
 
-    # Patrón para detectar la línea de artículo:
-    # Ej: BECKY  94755011  LENTE PARA S  sin color  sin talla  2  UN  107.00  249.00
+    # Patrón flexible para detectar línea de producto:
+    # Captura: (1: Modelo) (2: SKU 7-10 dígitos) ... (3: Cantidad) UN (4: Costo) (5: Precio)
     patron_item = re.compile(
-        r"^(.+?)\s+(\d{7,10})\s+.*?\b(?:sin talla|CH|MD|GD|XG|UNICA)\s+(\d+)\s+UN\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})$",
-        re.IGNORECASE
+        r"^(.+?)\s+(\d{7,10})\b.*?\b(\d+)\s+UN\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})"
     )
 
-    for page in reader.pages:
+    for idx_pag, page in enumerate(reader.pages):
         texto = page.extract_text() or ""
+        texto_debug.append(f"--- PÁGINA {idx_pag + 1} ---\n{texto}")
         
-        # Detectar si llegamos a la hoja final de RESUMEN
         if "ESTO NO ES UN PEDIDO" in texto or "PAQ-PARA: RESUMEN" in texto:
-            en_resumen = True
             break
 
-        # Extraer cabecera si aún no la tenemos
         if oc_num == "SIN_OC":
             m_oc = re.search(r"ORDEN DE COMPRA\s*/\s*P\.O\.\s*NUM:\s*(\d+)", texto)
             if m_oc:
-                oc_num = str(int(m_oc.group(1)))  # Quita ceros a la izquierda (ej. 0017428370 -> 17428370)
+                oc_num = str(int(m_oc.group(1)))
 
         if division == "000":
             m_div = re.search(r"DIVISI[ÓO]N\s*/\s*DIVISI[ÓO]N:\s*(\d+)", texto)
@@ -101,22 +96,21 @@ def leer_oc_sears(archivo_pdf):
             if m_etiq:
                 tipo_etiqueta = m_etiq.group(1).strip()
 
-        for linea in texto.split("\n"):
-            linea = linea.strip()
-            if not linea:
+        lineas = [l.strip() for l in texto.split("\n") if l.strip()]
+        
+        for i, linea in enumerate(lineas):
+            # 1. Detectar tienda (puede venir como "PAQ-PARA: 00105 PERISUR..." o "00104 PAQ-PARA: SATELITE...")
+            if "PAQ-PARA:" in linea:
+                m_num = re.search(r"\b(\d{5})\b", linea)
+                if m_num:
+                    raw_num = m_num.group(1)
+                    resto = linea.replace("PAQ-PARA:", "").replace(raw_num, "").strip()
+                    tienda_num_actual = int(raw_num)
+                    tienda_nombre_actual = limpiar_nombre_tienda(raw_num, resto)
                 continue
 
-            # Detectar cambio de tienda: PAQ-PARA: 00103 UNIVERSIDAD AV UNIVERSIDAD 1000
-            m_paq = re.match(r"^PAQ-PARA:\s*(\d+)\s*(.*)$", linea)
-            if m_paq:
-                raw_num = m_paq.group(1)
-                resto = m_paq.group(2)
-                tienda_num_actual = int(raw_num)
-                tienda_nombre_actual = limpiar_nombre_tienda(raw_num, resto)
-                continue
-
-            # Detectar línea de producto
-            m_prod = patron_item.match(linea)
+            # 2. Detectar producto en la misma línea
+            m_prod = patron_item.search(linea)
             if m_prod and tienda_num_actual is not None:
                 estilo = m_prod.group(1).strip()
                 cantidad = int(m_prod.group(3))
@@ -126,13 +120,25 @@ def leer_oc_sears(archivo_pdf):
                     "MODELO": estilo,
                     "CANTIDAD": cantidad
                 })
+            # 3. Respaldo por si pypdf partió el modelo en una línea y el SKU+Cantidad en la siguiente
+            elif re.match(r"^\d{7,10}\b.*?\b\d+\s+UN\s+[\d,]+\.\d{2}", linea) and tienda_num_actual is not None and i > 0:
+                m_cant = re.search(r"\b(\d+)\s+UN\s+([\d,]+\.\d{2})", linea)
+                estilo_prev = lineas[i - 1].strip()
+                if m_cant and "STYLE/ESTILO" not in estilo_prev and "PAQ-PARA" not in estilo_prev:
+                    registros.append({
+                        "TIENDA": tienda_nombre_actual,
+                        "NO_TIENDA": tienda_num_actual,
+                        "MODELO": estilo_prev,
+                        "CANTIDAD": int(m_cant.group(1))
+                    })
 
     df_raw = pd.DataFrame(registros)
     return {
         "oc": oc_num,
         "division": division,
         "tipo_etiqueta": tipo_etiqueta,
-        "df_raw": df_raw
+        "df_raw": df_raw,
+        "debug": "\n".join(texto_debug)
     }
 
 def generar_excel_surtido(info_oc):
@@ -140,7 +146,6 @@ def generar_excel_surtido(info_oc):
     oc = info_oc["oc"]
     division = info_oc["division"]
 
-    # Tabla pivote: filas = (TIENDA, NO_TIENDA), columnas = MODELO
     tabla = df_raw.pivot_table(
         index=["TIENDA", "NO_TIENDA"],
         columns="MODELO",
@@ -149,29 +154,23 @@ def generar_excel_surtido(info_oc):
         fill_value=0
     ).reset_index()
 
-    # Ordenar por número de tienda
     tabla = tabla.sort_values("NO_TIENDA").reset_index(drop=True)
 
-    # Columnas de modelos en orden alfabético/graduación
     modelos = [c for c in tabla.columns if c not in ["TIENDA", "NO_TIENDA"]]
     tabla["TOTAL"] = tabla[modelos].sum(axis=1)
 
-    # Crear archivo Excel con formato limpio
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        # Escribir tabla empezando en la fila 6 (índice 5) para dejar espacio a Remisión y OC
         tabla.to_excel(writer, sheet_name="SURTIDO", index=False, startrow=5)
         ws = writer.sheets["SURTIDO"]
 
-        # Estilos
         bold = Font(bold=True, size=11)
         header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
         thin = Side(border_style="thin", color="000000")
         borde = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-        # Datos de cabecera (iguales a tu captura)
         ws["A2"] = "REMISION"
-        ws["B2"] = ""  # Aquí escriben el número de factura/remisión cuando se facture
+        ws["B2"] = ""
         ws["A2"].font = bold
 
         ws["A4"] = f"OC. {oc}"
@@ -179,7 +178,6 @@ def generar_excel_surtido(info_oc):
         ws["C4"] = f"DIV. {division}"
         ws["C4"].font = bold
 
-        # Formatear encabezados (Fila 6) y celdas
         max_col = len(tabla.columns)
         max_row = 6 + len(tabla)
 
@@ -190,7 +188,6 @@ def generar_excel_surtido(info_oc):
             celda.alignment = Alignment(horizontal="center")
             celda.border = borde
 
-        # Reemplazar ceros por celdas vacías en modelos para lectura visual limpia (como tu Excel)
         for r in range(7, max_row + 1):
             for c in range(1, max_col + 1):
                 celda = ws.cell(row=r, column=c)
@@ -198,7 +195,6 @@ def generar_excel_surtido(info_oc):
                 if c >= 3 and c < max_col and celda.value == 0:
                     celda.value = None
 
-        # Fila de Totales abajo
         fila_total = max_row + 1
         ws.cell(row=fila_total, column=1, value="TOTAL").font = bold
         for c in range(3, max_col + 1):
@@ -208,7 +204,6 @@ def generar_excel_surtido(info_oc):
             celda_tot.font = bold
             celda_tot.border = borde
 
-        # Ajustar anchos de columna
         ws.column_dimensions["A"].width = 26
         ws.column_dimensions["B"].width = 12
         for c in range(3, max_col + 1):
@@ -228,7 +223,9 @@ if pdf_subido:
     df_raw = info["df_raw"]
 
     if df_raw.empty:
-        st.error("No se pudieron detectar tiendas ni modelos en este PDF. Revisa que sea una OC válida.")
+        st.error("No se pudieron detectar tiendas ni modelos en este PDF.")
+        with st.expander("🔍 Ver texto extraído del PDF (para diagnóstico)"):
+            st.text(info["debug"])
     else:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Orden de Compra", info["oc"])

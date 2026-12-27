@@ -24,6 +24,8 @@ TIENDAS_CONOCIDAS = {
     "00115": "ECATEPEC",
     "00118": "TEZONTLE",
     "00119": "NEZAHUALCOYOTL",
+    "00122": "TIENDA 122",
+    "00128": "TIENDA 128",
     "00181": "DORIANS FORJADORES",
     "00202": "GUADALAJARA CENTRO",
     "00206": "TANGAMANGA",
@@ -43,6 +45,7 @@ TIENDAS_CONOCIDAS = {
     "00247": "MAZATLAN GALERIAS",
     "00249": "PASEO LOS MOCHIS",
     "00253": "IRAPUATO CIBELES",
+    "00258": "TIENDA 258",
     "00301": "SAN LUIS POTOSI CENTRO",
 }
 
@@ -66,50 +69,60 @@ def leer_oc_sears(archivo_pdf):
     registros = []
     tienda_num_actual = None
     tienda_nombre_actual = None
-    texto_debug = []
 
-    # Patrón flexible para detectar línea de producto:
-    # Captura: (1: Modelo) (2: SKU 7-10 dígitos) ... (3: Cantidad) UN (4: Costo) (5: Precio)
+    # Ej: BECKY 94755011 LENTE PARA S sin color sin talla 2 UN 107.00 249.00
     patron_item = re.compile(
         r"^(.+?)\s+(\d{7,10})\b.*?\b(\d+)\s+UN\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})"
     )
 
-    for idx_pag, page in enumerate(reader.pages):
+    for page in reader.pages:
         texto = page.extract_text() or ""
-        texto_debug.append(f"--- PÁGINA {idx_pag + 1} ---\n{texto}")
         
         if "ESTO NO ES UN PEDIDO" in texto or "PAQ-PARA: RESUMEN" in texto:
             break
 
         if oc_num == "SIN_OC":
-            m_oc = re.search(r"ORDEN DE COMPRA\s*/\s*P\.O\.\s*NUM:\s*(\d+)", texto)
+            # Soporta "0017428370ORDEN DE COMPRA" o "ORDEN DE COMPRA / P.O. NUM: 0017428370"
+            m_oc = re.search(r"(\d{7,12})\s*ORDEN DE COMPRA|ORDEN DE COMPRA\s*/\s*P\.O\.\s*NUM:\s*(\d+)", texto)
             if m_oc:
-                oc_num = str(int(m_oc.group(1)))
+                val = m_oc.group(1) or m_oc.group(2)
+                oc_num = str(int(val))
 
         if division == "000":
-            m_div = re.search(r"DIVISI[ÓO]N\s*/\s*DIVISI[ÓO]N:\s*(\d+)", texto)
+            # Soporta "088 PÁGINA PEDIDO" o "DIVISIÓN / DIVISIÓN: 088"
+            m_div = re.search(r"\b(\d{3})\s+P[ÁA]GINA PEDIDO|DIVISI[ÓO]N\s*/\s*DIVISI[ÓO]N:\s*(\d+)", texto)
             if m_div:
-                division = str(int(m_div.group(1)))
+                val = m_div.group(1) or m_div.group(2)
+                division = str(int(val))
 
         if not tipo_etiqueta:
             m_etiq = re.search(r"TIPO ETIQUETA\s+([A-Z0-9]+)", texto)
             if m_etiq:
                 tipo_etiqueta = m_etiq.group(1).strip()
 
-        lineas = [l.strip() for l in texto.split("\n") if l.strip()]
-        
-        for i, linea in enumerate(lineas):
-            # 1. Detectar tienda (puede venir como "PAQ-PARA: 00105 PERISUR..." o "00104 PAQ-PARA: SATELITE...")
-            if "PAQ-PARA:" in linea:
-                m_num = re.search(r"\b(\d{5})\b", linea)
-                if m_num:
-                    raw_num = m_num.group(1)
-                    resto = linea.replace("PAQ-PARA:", "").replace(raw_num, "").strip()
-                    tienda_num_actual = int(raw_num)
-                    tienda_nombre_actual = limpiar_nombre_tienda(raw_num, resto)
+        for linea in texto.split("\n"):
+            linea = linea.strip()
+            if not linea:
                 continue
 
-            # 2. Detectar producto en la misma línea
+            # 1. Detectar tienda (soporta "DIRECCION00103PAQ-PARA:", "00122PAQ-PARA:" y "PAQ-PARA: 00103...")
+            if "PAQ-PARA:" in linea:
+                m_pegado = re.search(r"(\d{5})PAQ-PARA:", linea)
+                m_normal = re.search(r"PAQ-PARA:\s*(\d{5})", linea)
+                if m_pegado:
+                    raw_num = m_pegado.group(1)
+                    resto = linea[:m_pegado.start()].strip()
+                elif m_normal:
+                    raw_num = m_normal.group(1)
+                    resto = linea[m_normal.end():].strip()
+                else:
+                    continue
+
+                tienda_num_actual = int(raw_num)
+                tienda_nombre_actual = limpiar_nombre_tienda(raw_num, resto)
+                continue
+
+            # 2. Detectar línea de producto
             m_prod = patron_item.search(linea)
             if m_prod and tienda_num_actual is not None:
                 estilo = m_prod.group(1).strip()
@@ -120,25 +133,13 @@ def leer_oc_sears(archivo_pdf):
                     "MODELO": estilo,
                     "CANTIDAD": cantidad
                 })
-            # 3. Respaldo por si pypdf partió el modelo en una línea y el SKU+Cantidad en la siguiente
-            elif re.match(r"^\d{7,10}\b.*?\b\d+\s+UN\s+[\d,]+\.\d{2}", linea) and tienda_num_actual is not None and i > 0:
-                m_cant = re.search(r"\b(\d+)\s+UN\s+([\d,]+\.\d{2})", linea)
-                estilo_prev = lineas[i - 1].strip()
-                if m_cant and "STYLE/ESTILO" not in estilo_prev and "PAQ-PARA" not in estilo_prev:
-                    registros.append({
-                        "TIENDA": tienda_nombre_actual,
-                        "NO_TIENDA": tienda_num_actual,
-                        "MODELO": estilo_prev,
-                        "CANTIDAD": int(m_cant.group(1))
-                    })
 
     df_raw = pd.DataFrame(registros)
     return {
         "oc": oc_num,
         "division": division,
         "tipo_etiqueta": tipo_etiqueta,
-        "df_raw": df_raw,
-        "debug": "\n".join(texto_debug)
+        "df_raw": df_raw
     }
 
 def generar_excel_surtido(info_oc):
@@ -224,8 +225,6 @@ if pdf_subido:
 
     if df_raw.empty:
         st.error("No se pudieron detectar tiendas ni modelos en este PDF.")
-        with st.expander("🔍 Ver texto extraído del PDF (para diagnóstico)"):
-            st.text(info["debug"])
     else:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Orden de Compra", info["oc"])
